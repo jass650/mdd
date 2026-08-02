@@ -138,6 +138,10 @@ Think about whether you want this. Recording that starts itself is recording you
 
 **Nothing plays.** `rr play` uses `termux-media-player`. Failing that, open the `RollingRecorder` folder in any file manager and tap a file.
 
+**"termux-microphone-record: command not found" — and you're at a `root@localhost` prompt.** You're inside `proot-distro`. The `termux-*` commands don't cross that boundary: inside a proot container you lose the bridge to the Termux:API app, and with it the microphone. On Android 15 and newer this is especially firm. Run `exit` to get back to plain Termux and start the recorder there.
+
+You do not need root for any of this. Termux already owns its whole prefix — `pkg install` needs no sudo, and the recorder only ever writes to your own storage.
+
 **Check what happened:** `rr log` shows the last 30 lines. Every chunk saved, every file pruned, and every error is in there with a timestamp.
 
 ---
