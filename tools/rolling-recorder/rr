@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+#
+# rr — control the rolling recorder.
+#
+#   rr start | stop | status | list | play [n] | prune | space | config | log
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# shellcheck source=common.sh
+. "$SCRIPT_DIR/common.sh"
+
+usage() {
+    cat <<'EOF'
+rr — rolling voice recorder
+
+  rr start        begin recording (runs in the background, survives screen off)
+  rr stop         stop recording
+  rr status       is it running, how much is stored, how much room is left
+  rr list [n]     list the n most recent recordings (default 20)
+  rr play [n]     play a recording — no argument plays the most recent
+  rr prune        delete anything past the retention window right now
+  rr space        storage used, and what your settings project forward to
+  rr config       open the config file in an editor
+  rr log [n]      tail the recorder log
+
+Config lives at ~/.rolling-recorder/config
+EOF
+}
+
+# Newest first, one path per line.
+recordings() {
+    ls -1t "$AUDIO_DIR"/*.m4a 2>/dev/null
+}
+
+nth_recording() {
+    local n=$1
+    recordings | sed -n "${n}p"
+}
+
+cmd_start() {
+    if recorder_pid >/dev/null; then
+        echo "Already recording (pid $(recorder_pid))."
+        return 0
+    fi
+    if ! command -v termux-microphone-record >/dev/null 2>&1; then
+        echo "termux-microphone-record not found."
+        echo "Install the Termux:API package and app:  pkg install termux-api"
+        return 1
+    fi
+    rm -f "$STOP_FLAG"
+    nohup bash "$SCRIPT_DIR/recorder.sh" >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+
+    # Give the loop a moment to claim the mic, then confirm it actually took.
+    sleep 3
+    if recorder_pid >/dev/null; then
+        echo "Recording. Chunks of ${CHUNK_MINUTES}m, kept ${KEEP_DAYS} days."
+        echo "Files: $AUDIO_DIR"
+    else
+        echo "Recorder failed to start. Last few log lines:"
+        tail -n 10 "$LOG" 2>/dev/null
+        return 1
+    fi
+}
+
+cmd_stop() {
+    if ! recorder_pid >/dev/null; then
+        # Belt and braces: the mic could still be held by a crashed run.
+        termux-microphone-record -q >/dev/null 2>&1
+        termux-wake-unlock >/dev/null 2>&1
+        rm -f "$PID_FILE" "$CURRENT_FILE"
+        echo "Not recording."
+        return 0
+    fi
+    touch "$STOP_FLAG"
+    echo -n "Stopping"
+    local waited=0
+    while [ "$waited" -lt 20 ]; do
+        recorder_pid >/dev/null || break
+        echo -n "."
+        sleep 1
+        waited=$(( waited + 1 ))
+    done
+    echo
+    if recorder_pid >/dev/null; then
+        kill "$(recorder_pid)" 2>/dev/null
+        sleep 1
+    fi
+    termux-microphone-record -q >/dev/null 2>&1
+    termux-wake-unlock >/dev/null 2>&1
+    rm -f "$PID_FILE" "$CURRENT_FILE" "$STOP_FLAG"
+    echo "Stopped. The chunk in progress was saved."
+}
+
+cmd_status() {
+    local pid count bytes=0 f oldest newest free
+    if pid=$(recorder_pid); then
+        echo "State      recording (pid $pid)"
+        if [ -f "$CURRENT_FILE" ]; then
+            echo "Current    $(basename "$(cat "$CURRENT_FILE")")"
+        fi
+    else
+        echo "State      stopped"
+    fi
+
+    count=$(recordings | wc -l | tr -d ' ')
+    for f in "$AUDIO_DIR"/*.m4a; do
+        [ -e "$f" ] || continue
+        bytes=$(( bytes + $(stat -c %s "$f" 2>/dev/null || echo 0) ))
+    done
+
+    echo "Retention  ${KEEP_DAYS} days"
+    echo "Recordings ${count:-0}  ($(human_size "$bytes"))"
+
+    if [ "${count:-0}" -gt 0 ]; then
+        oldest=$(recordings | tail -n 1)
+        newest=$(recordings | head -n 1)
+        echo "Oldest     $(date -d "@$(stat -c %Y "$oldest")" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+        echo "Newest     $(date -d "@$(stat -c %Y "$newest")" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+    fi
+
+    free=$(free_mb)
+    [ -n "$free" ] && echo "Free space $(human_size $(( free * 1024 * 1024 )))"
+    echo "Folder     $AUDIO_DIR"
+}
+
+cmd_list() {
+    local limit=${1:-20} i=1 f bytes
+    if [ -z "$(recordings)" ]; then
+        echo "No recordings yet."
+        return 0
+    fi
+    while IFS= read -r f; do
+        [ "$i" -gt "$limit" ] && break
+        bytes=$(stat -c %s "$f" 2>/dev/null || echo 0)
+        printf '%3d  %s  %8s\n' \
+            "$i" \
+            "$(date -d "@$(stat -c %Y "$f")" '+%a %d %b %H:%M' 2>/dev/null)" \
+            "$(human_size "$bytes")"
+        i=$(( i + 1 ))
+    done < <(recordings)
+}
+
+cmd_play() {
+    local n=${1:-1} f
+    f=$(nth_recording "$n")
+    if [ -z "$f" ]; then
+        echo "No recording at position $n. Try: rr list"
+        return 1
+    fi
+    echo "Playing $(basename "$f")"
+    if command -v termux-media-player >/dev/null 2>&1; then
+        termux-media-player play "$f"
+        echo "Controls: termux-media-player pause | resume | stop"
+    else
+        termux-open --content-type audio/mp4 "$f"
+    fi
+}
+
+cmd_prune() {
+    local before after
+    before=$(recordings | wc -l | tr -d ' ')
+    prune
+    after=$(recordings | wc -l | tr -d ' ')
+    echo "Deleted $(( before - after )) recording(s) older than ${KEEP_DAYS} days. ${after} remain."
+}
+
+cmd_space() {
+    local bytes=0 f per_hour count
+    for f in "$AUDIO_DIR"/*.m4a; do
+        [ -e "$f" ] || continue
+        bytes=$(( bytes + $(stat -c %s "$f" 2>/dev/null || echo 0) ))
+    done
+    count=$(recordings | wc -l | tr -d ' ')
+    per_hour=$(( BITRATE / 8 * 3600 ))
+
+    echo "Stored now      $(human_size "$bytes")  across ${count:-0} file(s)"
+    echo "Free on device  $(human_size $(( $(free_mb) * 1024 * 1024 )))"
+    echo
+    echo "At ${BITRATE} bps your settings cost about:"
+    echo "  per hour      $(human_size "$per_hour")"
+    echo "  8h a day      $(human_size $(( per_hour * 8 )))  →  $(human_size $(( per_hour * 8 * KEEP_DAYS ))) over ${KEEP_DAYS} days"
+    echo "  24h a day     $(human_size $(( per_hour * 24 )))  →  $(human_size $(( per_hour * 24 * KEEP_DAYS ))) over ${KEEP_DAYS} days"
+    echo
+    echo "Recording stops early if free space drops under ${MIN_FREE_MB}MB."
+}
+
+cmd_config() {
+    "${EDITOR:-nano}" "$CONFIG_FILE"
+    echo "Restart the recorder for changes to take effect:  rr stop && rr start"
+}
+
+cmd_log() {
+    tail -n "${1:-30}" "$LOG" 2>/dev/null || echo "No log yet."
+}
+
+case "${1:-help}" in
+    start)   shift; cmd_start "$@" ;;
+    stop)    shift; cmd_stop "$@" ;;
+    status)  shift; cmd_status "$@" ;;
+    list|ls) shift; cmd_list "$@" ;;
+    play)    shift; cmd_play "$@" ;;
+    prune)   shift; cmd_prune "$@" ;;
+    space)   shift; cmd_space "$@" ;;
+    config)  shift; cmd_config "$@" ;;
+    log)     shift; cmd_log "$@" ;;
+    help|-h|--help) usage ;;
+    *) echo "Unknown command: $1"; echo; usage; exit 1 ;;
+esac
